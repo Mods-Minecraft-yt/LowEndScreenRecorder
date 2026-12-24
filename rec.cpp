@@ -123,6 +123,10 @@ static void Record(Cfg c) {
     ComPtr<IDXGIOutputDuplication> dup; OK(output1->DuplicateOutput(dev.Get(), &dup));
     DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
     UINT W = dd.ModeDesc.Width, H = dd.ModeDesc.Height;
+    // screen is about as fast as the target (e.g. 60.06 Hz): keep every frame
+    DXGI_RATIONAL hz = dd.ModeDesc.RefreshRate;
+    bool every = hz.Denominator && hz.Numerator <= 1.02 * c.fps * hz.Denominator;
+    long long missed = 0;
     UINT oh = c.height && (UINT)c.height < H ? c.height : H & ~1u;
     UINT ow = (UINT)((unsigned long long)W * oh / H) & ~1u;
 
@@ -139,6 +143,8 @@ static void Record(Cfg c) {
     OK(vdev->CreateVideoProcessor(ve.Get(), 0, &vp));
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{ 0, D3D11_VPIV_DIMENSION_TEXTURE2D };
     OK(vdev->CreateVideoProcessorInputView(comp.Get(), ve.Get(), &ivd, &iv));
+    ComPtr<ID3D11VideoProcessorInputView> ivClean; // used when there is no cursor to draw
+    OK(vdev->CreateVideoProcessorInputView(clean.Get(), ve.Get(), &ivd, &ivClean));
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{}; cs.YCbCr_Matrix = 1; cs.Nominal_Range = 1;
     vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &cs);
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}; // full-range RGB input
@@ -232,9 +238,10 @@ static void Record(Cfg c) {
                 if (fi.LastPresentTime.QuadPart) {
                     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
                     if (d.Width != W || d.Height != H) throw std::wstring(L"Display resolution changed; recording stopped.");
+                    if (captured && fi.AccumulatedFrames > 1) missed += fi.AccumulatedFrames - 1;
                     ctx->CopyResource(clean.Get(), tex.Get()); captured++;
                     double p = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
-                    if (p >= nextAt - step * 0.25 && p > lastPts) pts = p;
+                    if ((every || p >= nextAt - step * 0.25) && p > lastPts) pts = p;
                     lastPresent = p;
                 } else if (fi.LastMouseUpdateTime.QuadPart && fi.PointerPosition.Visible) {
                     // cursor moved on an otherwise still screen
@@ -258,10 +265,11 @@ static void Record(Cfg c) {
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
         else {
             Check(hr, L"AllocateSample");
-            ctx->CopyResource(comp.Get(), clean.Get());
             CURSORINFO ci{ sizeof(ci) }; DXGI_OUTPUT_DESC od; output->GetDesc(&od);
             ComPtr<IDXGISurface1> surf; HDC dc;
-            if (GetCursorInfo(&ci) && ci.flags == CURSOR_SHOWING && SUCCEEDED(comp.As(&surf)) && SUCCEEDED(surf->GetDC(FALSE, &dc))) {
+            bool cursor = GetCursorInfo(&ci) && ci.flags == CURSOR_SHOWING;
+            if (cursor) ctx->CopyResource(comp.Get(), clean.Get()); // only copy when needed
+            if (cursor && SUCCEEDED(comp.As(&surf)) && SUCCEEDED(surf->GetDC(FALSE, &dc))) {
                 ICONINFO ii;
                 if (GetIconInfo(ci.hCursor, &ii)) {
                     DrawIconEx(dc, ci.ptScreenPos.x - od.DesktopCoordinates.left - (int)ii.xHotspot, ci.ptScreenPos.y - od.DesktopCoordinates.top - (int)ii.yHotspot, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
@@ -275,7 +283,7 @@ static void Record(Cfg c) {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{ D3D11_VPOV_DIMENSION_TEXTURE2D };
             auto& ov = views[nv.Get()];
             if (!ov) OK(vdev->CreateVideoProcessorOutputView(nv.Get(), ve.Get(), &ovd, &ov));
-            D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.Get();
+            D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = cursor ? iv.Get() : ivClean.Get();
             OK(vctx->VideoProcessorBlt(vp.Get(), ov.Get(), 0, 1, &st));
             ComPtr<IMF2DBuffer> b2; DWORD bytes; OK(mb.As(&b2)); OK(b2->GetContiguousLength(&bytes)); mb->SetCurrentLength(bytes);
             sample->SetSampleTime((long long)(pts * 1e7));
@@ -293,8 +301,8 @@ static void Record(Cfg c) {
             WIN32_FILE_ATTRIBUTE_DATA fd{}; GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fd);
             unsigned long long size = (unsigned long long)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
             wchar_t s[300];
-            swprintf_s(s, L"REC %02d:%02d  hardware H.264 %ux%u\nCapture %.0f fps   Encode %.0f fps   Dropped %lld\nAvg %.1f Mbps   CPU %.1f%%",
-                (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured - lastCap) / span, (written - lastWr) / span, dropped,
+            swprintf_s(s, L"REC %02d:%02d  hardware H.264 %ux%u\nCapture %.0f fps   Encode %.0f fps   Dropped %lld   Missed %lld\nAvg %.1f Mbps   CPU %.1f%%",
+                (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured - lastCap) / span, (written - lastWr) / span, dropped, missed,
                 size * 8 / elapsed / 1e6, (cpu - lastCpu) / (span * 1e7 * si.dwNumberOfProcessors) * 100);
             Post(WM_STAT, s);
             lastStat = elapsed; lastCap = captured; lastWr = written; lastCpu = cpu;
@@ -304,7 +312,7 @@ static void Record(Cfg c) {
     for (auto& a : src) a.client->Stop();
     if (timer) CloseHandle(timer);
     OK(writer->Finalize());
-    Post(WM_STAT, L"Saved " + path + L"\nDropped frames: " + std::to_wstring(dropped));
+    Post(WM_STAT, L"Saved " + path + L"\nDropped frames: " + std::to_wstring(dropped) + L"   Missed: " + std::to_wstring(missed));
 }
 
 static int Sel(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
