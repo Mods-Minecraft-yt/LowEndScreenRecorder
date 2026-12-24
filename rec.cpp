@@ -139,6 +139,9 @@ static void Record(Cfg c) {
     OK(vdev->CreateVideoProcessorInputView(comp.Get(), ve.Get(), &ivd, &iv));
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{}; cs.YCbCr_Matrix = 1; cs.Nominal_Range = 1;
     vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &cs);
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}; // full-range RGB input
+    vctx->VideoProcessorSetStreamColorSpace(vp.Get(), 0, &rgb);
+    vctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);
 
     SYSTEMTIME t; GetLocalTime(&t); wchar_t name[64];
     swprintf_s(name, L"\\LiteRec_%04d%02d%02d_%02d%02d%02d.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
@@ -157,6 +160,10 @@ static void Record(Cfg c) {
         MFSetAttributeSize(m, MF_MT_FRAME_SIZE, ow, oh);
         MFSetAttributeRatio(m, MF_MT_FRAME_RATE, c.fps, 1);
         m->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        m->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        m->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        m->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        m->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     }
     vo->SetUINT32(MF_MT_AVG_BITRATE, c.mbps * 1000000);
     DWORD vs, as = 0;
@@ -203,22 +210,14 @@ static void Record(Cfg c) {
     for (auto& a : src) OK(a.client->Start());
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     LARGE_INTEGER freq, start, now; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
-    long long n = 0, audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
-    double lastStat = 0, elapsed = 0;
+    long long audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
+    double lastStat = 0, elapsed = 0, lastPts = -1;
     SYSTEM_INFO si; GetSystemInfo(&si);
 
     while (!stopFlag) {
         QueryPerformanceCounter(&now);
         elapsed = double(now.QuadPart - start.QuadPart) / freq.QuadPart;
-        double wait = double(n) / c.fps - elapsed;
-        if (wait > 0) {
-            LARGE_INTEGER due; due.QuadPart = -(long long)(wait * 1e7);
-            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-            else Sleep((DWORD)(wait * 1000));
-            continue;
-        }
-        long long due = (long long)(elapsed * c.fps);
-        if (due > n) { dropped += due - n; n = due; }
+        double pts = -1, step = 1.0 / c.fps;
 
         if (!dup) output1->DuplicateOutput(dev.Get(), &dup);
         if (dup) {
@@ -230,11 +229,20 @@ static void Record(Cfg c) {
                     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
                     if (d.Width != W || d.Height != H) throw std::wstring(L"Display resolution changed; recording stopped.");
                     ctx->CopyResource(clean.Get(), tex.Get()); captured++;
+                    double p = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
+                    if (p - lastPts >= step * 0.75) pts = p;
                 }
                 dup->ReleaseFrame();
             } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
         }
 
+        if (pts < 0 && elapsed - std::max(lastPts, 0.0) >= 0.1) pts = elapsed; // still screen
+        if (pts < 0) { // nothing new: short nap
+            LARGE_INTEGER nap; nap.QuadPart = -20000;
+            if (timer && SetWaitableTimer(timer, &nap, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+            else Sleep(2);
+        } else {
+        lastPts = pts;
         ComPtr<IMFSample> sample;
         HRESULT hr = pool->AllocateSample(&sample);
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
@@ -260,12 +268,12 @@ static void Record(Cfg c) {
             D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.Get();
             OK(vctx->VideoProcessorBlt(vp.Get(), ov.Get(), 0, 1, &st));
             ComPtr<IMF2DBuffer> b2; DWORD bytes; OK(mb.As(&b2)); OK(b2->GetContiguousLength(&bytes)); mb->SetCurrentLength(bytes);
-            sample->SetSampleTime(n * 10000000 / c.fps);
+            sample->SetSampleTime((long long)(pts * 1e7));
             sample->SetSampleDuration(10000000 / c.fps);
             OK(writer->WriteSample(vs, sample.Get()));
             written++;
         }
-        n++;
+        }
         if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, std::max(0LL, (long long)((elapsed - 0.1) * 48000)));
 
         if (elapsed - lastStat >= 1) {
@@ -282,7 +290,7 @@ static void Record(Cfg c) {
             lastStat = elapsed; lastCap = captured; lastWr = written; lastCpu = cpu;
         }
     }
-    if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, n * 48000 / c.fps);
+    if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, (long long)((lastPts + 1.0 / c.fps) * 48000));
     for (auto& a : src) a.client->Stop();
     if (timer) CloseHandle(timer);
     OK(writer->Finalize());
