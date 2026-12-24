@@ -215,7 +215,7 @@ static void Record(Cfg c) {
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     LARGE_INTEGER freq, start, now; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
     long long audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
-    double lastStat = 0, elapsed = 0, lastPts = -1, nextAt = 0;
+    double lastStat = 0, elapsed = 0, lastPts = -1, nextAt = 0, lastPresent = 0;
     SYSTEM_INFO si; GetSystemInfo(&si);
 
     while (!stopFlag) {
@@ -235,6 +235,11 @@ static void Record(Cfg c) {
                     ctx->CopyResource(clean.Get(), tex.Get()); captured++;
                     double p = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
                     if (p >= nextAt - step * 0.25 && p > lastPts) pts = p;
+                    lastPresent = p;
+                } else if (fi.LastMouseUpdateTime.QuadPart && fi.PointerPosition.Visible) {
+                    // cursor moved on an otherwise still screen
+                    double p = double(fi.LastMouseUpdateTime.QuadPart - start.QuadPart) / freq.QuadPart;
+                    if (p - lastPresent > step * 2 && p >= nextAt - step * 0.25 && p > lastPts) pts = p;
                 }
                 dup->ReleaseFrame();
             } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
