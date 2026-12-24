@@ -1,0 +1,367 @@
+// LiteRec: DXGI Desktop Duplication -> D3D11 video processor (NV12) -> hardware H.264 (Media Foundation)
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11_4.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <shlobj.h>
+#include <dwmapi.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <atomic>
+#include <string>
+#include <thread>
+#include <vector>
+#pragma comment(lib,"d3d11")
+#pragma comment(lib,"dxgi")
+#pragma comment(lib,"mf")
+#pragma comment(lib,"mfplat")
+#pragma comment(lib,"mfreadwrite")
+#pragma comment(lib,"mfuuid")
+#pragma comment(lib,"strmiids")
+#pragma comment(lib,"ole32")
+#pragma comment(lib,"user32")
+#pragma comment(lib,"gdi32")
+#pragma comment(lib,"shell32")
+#pragma comment(lib,"dwmapi")
+#pragma comment(lib,"uuid")
+using Microsoft::WRL::ComPtr;
+
+struct Cfg { int monitor, fps, mbps, height, audio; std::wstring dir; };
+static HWND win, cMon, cFps, cRate, cRes, cAud, bRec, bStop, bDir, sDir, sStat;
+static std::atomic<bool> stopFlag, running;
+static std::thread worker;
+static std::wstring folder;
+#define WM_STAT (WM_APP+1)
+#define WM_DONE (WM_APP+2)
+
+static void Check(HRESULT hr, const wchar_t* what) {
+    if (FAILED(hr)) { wchar_t b[300]; swprintf_s(b, L"%s failed (0x%08X)", what, (unsigned)hr); throw std::wstring(b); }
+}
+#define OK(x) Check((x), L#x)
+static void Post(UINT m, const std::wstring& s) { PostMessageW(win, m, 0, (LPARAM)new std::wstring(s)); }
+
+struct Audio {
+    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<short> fifo;
+    void Open(bool loopback) {
+        ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDevice> dev;
+        OK(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)));
+        OK(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev));
+        OK(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)client.GetAddressOf()));
+        WAVEFORMATEX f{ WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        OK(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10000000, 0, &f, nullptr));
+        OK(client->GetService(IID_PPV_ARGS(&cap)));
+    }
+    void Drain() {
+        UINT32 n = 0;
+        while (SUCCEEDED(cap->GetNextPacketSize(&n)) && n) {
+            BYTE* p; DWORD fl;
+            OK(cap->GetBuffer(&p, &n, &fl, nullptr, nullptr));
+            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) fifo.insert(fifo.end(), n * 2, 0);
+            else fifo.insert(fifo.end(), (short*)p, (short*)p + n * 2);
+            cap->ReleaseBuffer(n);
+        }
+    }
+};
+
+static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, long long& done, long long target) {
+    for (auto& a : src) a.Drain();
+    long long n = target - done;
+    if (n < 480) return;
+    ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
+    OK(MFCreateMemoryBuffer((DWORD)n * 4, &buf));
+    OK(buf->Lock(&p, nullptr, nullptr));
+    short* out = (short*)p;
+    for (long long i = 0; i < n * 2; i++) {
+        int v = 0;
+        for (auto& a : src) if (i < (long long)a.fifo.size()) v += a.fifo[(size_t)i];
+        out[i] = (short)std::max(-32768, std::min(32767, v));
+    }
+    buf->Unlock(); buf->SetCurrentLength((DWORD)n * 4);
+    for (auto& a : src) {
+        a.fifo.erase(a.fifo.begin(), a.fifo.begin() + std::min(a.fifo.size(), (size_t)n * 2));
+        if (a.fifo.size() > 28800) a.fifo.erase(a.fifo.begin(), a.fifo.end() - 9600); // limit drift
+    }
+    OK(MFCreateSample(&s)); s->AddBuffer(buf.Get());
+    s->SetSampleTime(done * 10000000 / 48000); s->SetSampleDuration(n * 10000000 / 48000);
+    OK(w->WriteSample(stream, s.Get()));
+    done = target;
+}
+
+static ComPtr<IMFMediaType> Type(REFGUID major, REFGUID sub) {
+    ComPtr<IMFMediaType> t; OK(MFCreateMediaType(&t));
+    t->SetGUID(MF_MT_MAJOR_TYPE, major); t->SetGUID(MF_MT_SUBTYPE, sub); return t;
+}
+
+static void Record(Cfg c) {
+    // Hardware encoder must exist; never fall back to software.
+    MFT_REGISTER_TYPE_INFO in{ MFMediaType_Video, MFVideoFormat_NV12 }, outInfo{ MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** acts = nullptr; UINT32 count = 0;
+    OK(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &in, &outInfo, &acts, &count));
+    for (UINT32 i = 0; i < count; i++) acts[i]->Release();
+    CoTaskMemFree(acts);
+    if (!count) throw std::wstring(L"No hardware H.264 encoder. Install the Intel HD Graphics 5500 driver (see README).");
+
+    ComPtr<IDXGIFactory1> factory; ComPtr<IDXGIAdapter1> adapter; ComPtr<IDXGIOutput> output;
+    OK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    OK(factory->EnumAdapters1(0, &adapter));
+    OK(adapter->EnumOutputs(c.monitor, &output));
+    ComPtr<IDXGIOutput1> output1; OK(output.As(&output1));
+    ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
+    OK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx));
+    ComPtr<ID3D11Multithread> mt; OK(dev.As(&mt)); mt->SetMultithreadProtected(TRUE);
+    ComPtr<IDXGIOutputDuplication> dup; OK(output1->DuplicateOutput(dev.Get(), &dup));
+    DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
+    UINT W = dd.ModeDesc.Width, H = dd.ModeDesc.Height;
+    UINT oh = c.height && (UINT)c.height < H ? c.height : H & ~1u;
+    UINT ow = (UINT)((unsigned long long)W * oh / H) & ~1u;
+
+    D3D11_TEXTURE2D_DESC td{ W, H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+    ComPtr<ID3D11Texture2D> clean, comp;
+    OK(dev->CreateTexture2D(&td, nullptr, &clean));
+    td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+    OK(dev->CreateTexture2D(&td, nullptr, &comp));
+
+    ComPtr<ID3D11VideoDevice> vdev; ComPtr<ID3D11VideoContext> vctx; OK(dev.As(&vdev)); OK(ctx.As(&vctx));
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{ D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {(UINT)c.fps,1}, W, H, {(UINT)c.fps,1}, ow, oh, D3D11_VIDEO_USAGE_OPTIMAL_SPEED };
+    ComPtr<ID3D11VideoProcessorEnumerator> ve; ComPtr<ID3D11VideoProcessor> vp; ComPtr<ID3D11VideoProcessorInputView> iv;
+    OK(vdev->CreateVideoProcessorEnumerator(&cd, &ve));
+    OK(vdev->CreateVideoProcessor(ve.Get(), 0, &vp));
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{ 0, D3D11_VPIV_DIMENSION_TEXTURE2D };
+    OK(vdev->CreateVideoProcessorInputView(comp.Get(), ve.Get(), &ivd, &iv));
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{}; cs.YCbCr_Matrix = 1; cs.Nominal_Range = 1;
+    vctx->VideoProcessorSetOutputColorSpace(vp.Get(), &cs);
+
+    SYSTEMTIME t; GetLocalTime(&t); wchar_t name[64];
+    swprintf_s(name, L"\\LiteRec_%04d%02d%02d_%02d%02d%02d.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::wstring path = c.dir + name;
+
+    UINT token; ComPtr<IMFDXGIDeviceManager> mgr;
+    OK(MFCreateDXGIDeviceManager(&token, &mgr)); OK(mgr->ResetDevice(dev.Get(), token));
+    ComPtr<IMFAttributes> wa; OK(MFCreateAttributes(&wa, 4));
+    wa->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    wa->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE); // video queue is bounded by the allocator
+    wa->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, mgr.Get());
+    ComPtr<IMFSinkWriter> writer; OK(MFCreateSinkWriterFromURL(path.c_str(), nullptr, wa.Get(), &writer));
+
+    auto vo = Type(MFMediaType_Video, MFVideoFormat_H264), vi = Type(MFMediaType_Video, MFVideoFormat_NV12);
+    for (auto* m : { vo.Get(), vi.Get() }) {
+        MFSetAttributeSize(m, MF_MT_FRAME_SIZE, ow, oh);
+        MFSetAttributeRatio(m, MF_MT_FRAME_RATE, c.fps, 1);
+        m->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    }
+    vo->SetUINT32(MF_MT_AVG_BITRATE, c.mbps * 1000000);
+    DWORD vs, as = 0;
+    OK(writer->AddStream(vo.Get(), &vs));
+    ComPtr<IMFAttributes> ep; OK(MFCreateAttributes(&ep, 3));
+    ep->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+    ep->SetUINT32(CODECAPI_AVEncCommonMeanBitRate, c.mbps * 1000000);
+    ep->SetUINT32(CODECAPI_AVEncCommonQualityVsSpeed, 33); // favour speed
+    OK(writer->SetInputMediaType(vs, vi.Get(), ep.Get()));
+
+    ComPtr<IMFSinkWriterEx> ex; OK(writer.As(&ex));
+    bool hardware = false;
+    for (DWORD i = 0;; i++) {
+        GUID cat; ComPtr<IMFTransform> mft; ComPtr<IMFAttributes> a; UINT32 len = 0;
+        if (FAILED(ex->GetTransformForStream(vs, i, &cat, &mft))) break;
+        if (cat == MFT_CATEGORY_VIDEO_ENCODER && SUCCEEDED(mft->GetAttributes(&a)) && SUCCEEDED(a->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &len))) hardware = true;
+    }
+    if (!hardware) throw std::wstring(L"Windows chose a software encoder; stopped. Update the Intel driver or lower resolution/FPS.");
+
+    std::vector<Audio> src;
+    if (c.audio & 1) { src.emplace_back(); src.back().Open(true); }
+    if (c.audio & 2) { src.emplace_back(); src.back().Open(false); }
+    if (!src.empty()) {
+        auto ao = Type(MFMediaType_Audio, MFAudioFormat_AAC), ai = Type(MFMediaType_Audio, MFAudioFormat_PCM);
+        for (auto* m : { ao.Get(), ai.Get() }) {
+            m->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+            m->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+            m->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        }
+        ao->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000); // 192 kbps
+        ai->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        ai->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000);
+        OK(writer->AddStream(ao.Get(), &as));
+        OK(writer->SetInputMediaType(as, ai.Get(), nullptr));
+    }
+
+    ComPtr<IMFVideoSampleAllocatorEx> pool; OK(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&pool)));
+    OK(pool->SetDirectXManager(mgr.Get()));
+    ComPtr<IMFAttributes> pa; OK(MFCreateAttributes(&pa, 1));
+    pa->SetUINT32(MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET);
+    OK(pool->InitializeSampleAllocatorEx(4, 8, pa.Get(), vi.Get()));
+
+    OK(writer->BeginWriting());
+    for (auto& a : src) OK(a.client->Start());
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER freq, start, now; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
+    long long n = 0, audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
+    double lastStat = 0, elapsed = 0;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+
+    while (!stopFlag) {
+        QueryPerformanceCounter(&now);
+        elapsed = double(now.QuadPart - start.QuadPart) / freq.QuadPart;
+        double wait = double(n) / c.fps - elapsed;
+        if (wait > 0) {
+            LARGE_INTEGER due; due.QuadPart = -(long long)(wait * 1e7);
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+            else Sleep((DWORD)(wait * 1000));
+            continue;
+        }
+        long long due = (long long)(elapsed * c.fps);
+        if (due > n) { dropped += due - n; n = due; }
+
+        if (!dup) output1->DuplicateOutput(dev.Get(), &dup);
+        if (dup) {
+            DXGI_OUTDUPL_FRAME_INFO fi; ComPtr<IDXGIResource> res;
+            HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
+            if (SUCCEEDED(hr)) {
+                ComPtr<ID3D11Texture2D> tex; res.As(&tex);
+                if (fi.LastPresentTime.QuadPart) {
+                    D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+                    if (d.Width != W || d.Height != H) throw std::wstring(L"Display resolution changed; recording stopped.");
+                    ctx->CopyResource(clean.Get(), tex.Get()); captured++;
+                }
+                dup->ReleaseFrame();
+            } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
+        }
+
+        ComPtr<IMFSample> sample;
+        HRESULT hr = pool->AllocateSample(&sample);
+        if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
+        else {
+            Check(hr, L"AllocateSample");
+            ctx->CopyResource(comp.Get(), clean.Get());
+            CURSORINFO ci{ sizeof(ci) }; DXGI_OUTPUT_DESC od; output->GetDesc(&od);
+            ComPtr<IDXGISurface1> surf; HDC dc;
+            if (GetCursorInfo(&ci) && ci.flags == CURSOR_SHOWING && SUCCEEDED(comp.As(&surf)) && SUCCEEDED(surf->GetDC(FALSE, &dc))) {
+                ICONINFO ii;
+                if (GetIconInfo(ci.hCursor, &ii)) {
+                    DrawIconEx(dc, ci.ptScreenPos.x - od.DesktopCoordinates.left - (int)ii.xHotspot, ci.ptScreenPos.y - od.DesktopCoordinates.top - (int)ii.yHotspot, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                    DeleteObject(ii.hbmMask); if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                }
+                surf->ReleaseDC(nullptr);
+            }
+            ComPtr<IMFMediaBuffer> mb; ComPtr<IMFDXGIBuffer> gb; ComPtr<ID3D11Texture2D> nv; UINT slice;
+            OK(sample->GetBufferByIndex(0, &mb)); OK(mb.As(&gb));
+            OK(gb->GetResource(IID_PPV_ARGS(&nv))); OK(gb->GetSubresourceIndex(&slice));
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{ D3D11_VPOV_DIMENSION_TEXTURE2D };
+            ComPtr<ID3D11VideoProcessorOutputView> ov;
+            OK(vdev->CreateVideoProcessorOutputView(nv.Get(), ve.Get(), &ovd, &ov));
+            D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.Get();
+            OK(vctx->VideoProcessorBlt(vp.Get(), ov.Get(), 0, 1, &st));
+            ComPtr<IMF2DBuffer> b2; DWORD bytes; OK(mb.As(&b2)); OK(b2->GetContiguousLength(&bytes)); mb->SetCurrentLength(bytes);
+            sample->SetSampleTime(n * 10000000 / c.fps);
+            sample->SetSampleDuration(10000000 / c.fps);
+            OK(writer->WriteSample(vs, sample.Get()));
+            written++;
+        }
+        n++;
+        if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, std::max(0LL, (long long)((elapsed - 0.1) * 48000)));
+
+        if (elapsed - lastStat >= 1) {
+            FILETIME a, b, k, u; GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u);
+            long long cpu = ((long long)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((long long)u.dwHighDateTime << 32 | u.dwLowDateTime);
+            double span = elapsed - lastStat;
+            WIN32_FILE_ATTRIBUTE_DATA fd{}; GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fd);
+            unsigned long long size = (unsigned long long)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
+            wchar_t s[300];
+            swprintf_s(s, L"REC %02d:%02d  hardware H.264 %ux%u\nCapture %.0f fps   Encode %.0f fps   Dropped %lld\nAvg %.1f Mbps   CPU %.1f%%",
+                (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured - lastCap) / span, (written - lastWr) / span, dropped,
+                size * 8 / elapsed / 1e6, (cpu - lastCpu) / (span * 1e7 * si.dwNumberOfProcessors) * 100);
+            Post(WM_STAT, s);
+            lastStat = elapsed; lastCap = captured; lastWr = written; lastCpu = cpu;
+        }
+    }
+    if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, n * 48000 / c.fps);
+    for (auto& a : src) a.client->Stop();
+    if (timer) CloseHandle(timer);
+    OK(writer->Finalize());
+    Post(WM_STAT, L"Saved " + path + L"\nDropped frames: " + std::to_wstring(dropped));
+}
+
+static int Sel(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
+static void Start() {
+    if (running) return;
+    const int fps[] = { 30,45,50,60 }, rate[] = { 12,20,30,50 }, res[] = { 0,900,720 };
+    Cfg c{ Sel(cMon), fps[Sel(cFps)], rate[Sel(cRate)], res[Sel(cRes)], Sel(cAud), folder };
+    if (worker.joinable()) worker.join();
+    stopFlag = false; running = true;
+    EnableWindow(bRec, FALSE); EnableWindow(bStop, TRUE); SetWindowTextW(sStat, L"Starting...");
+    worker = std::thread([c] {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED); MFStartup(MF_VERSION);
+        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+        try { Record(c); } catch (const std::wstring& e) { Post(WM_STAT, L"ERROR: " + e); }
+        SetThreadExecutionState(ES_CONTINUOUS); MFShutdown(); CoUninitialize();
+        PostMessageW(win, WM_DONE, 0, 0);
+    });
+}
+
+static HWND Make(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id = 0) {
+    HWND c = CreateWindowW(cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, win, (HMENU)(INT_PTR)id, nullptr, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), 0); return c;
+}
+static HWND Combo(const wchar_t* label, int y, std::initializer_list<const wchar_t*> items, int def) {
+    Make(L"STATIC", label, 0, 16, y + 4, 90, 20);
+    HWND c = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 110, y, 250, 200);
+    for (auto s : items) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)s);
+    SendMessageW(c, CB_SETCURSEL, def, 0); return c;
+}
+
+static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static HBRUSH dark = CreateSolidBrush(RGB(30, 30, 34));
+    switch (m) {
+    case WM_CTLCOLORSTATIC: SetTextColor((HDC)w, RGB(230, 230, 230)); SetBkColor((HDC)w, RGB(30, 30, 34)); return (LRESULT)dark;
+    case WM_HOTKEY: if (running) stopFlag = true; else Start(); return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == 1) Start();
+        if (LOWORD(w) == 2) stopFlag = true;
+        if (LOWORD(w) == 3) {
+            BROWSEINFOW bi{}; bi.hwndOwner = h; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            if (PIDLIST_ABSOLUTE p = SHBrowseForFolderW(&bi)) {
+                wchar_t b[MAX_PATH]; if (SHGetPathFromIDListW(p, b)) { folder = b; SetWindowTextW(sDir, b); }
+                CoTaskMemFree(p);
+            }
+        }
+        return 0;
+    case WM_STAT: { auto s = (std::wstring*)l; SetWindowTextW(sStat, s->c_str()); delete s; return 0; }
+    case WM_DONE: worker.join(); running = false; EnableWindow(bRec, TRUE); EnableWindow(bStop, FALSE); return 0;
+    case WM_CLOSE: stopFlag = true; if (worker.joinable()) worker.join(); DestroyWindow(h); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = L"LiteRec";
+    wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 34)); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    win = CreateWindowW(L"LiteRec", L"LiteRec", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 392, 430, nullptr, nullptr, inst, nullptr);
+    BOOL on = TRUE; DwmSetWindowAttribute(win, 20, &on, sizeof(on));
+    cMon = Combo(L"Monitor", 12, { L"Display 1 (primary GPU)", L"Display 2" }, 0);
+    cFps = Combo(L"FPS", 44, { L"30", L"45", L"50", L"60" }, 3);
+    cRate = Combo(L"Quality", 76, { L"Low - 12 Mbps", L"Medium - 20 Mbps", L"High - 30 Mbps", L"Max - 50 Mbps" }, 2);
+    cRes = Combo(L"Resolution", 108, { L"Original", L"900p", L"720p" }, 0);
+    cAud = Combo(L"Audio", 140, { L"None", L"Desktop", L"Microphone", L"Desktop + Microphone" }, 1);
+    PWSTR v = nullptr; SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &v); folder = v ? v : L"."; CoTaskMemFree(v);
+    sDir = Make(L"STATIC", folder.c_str(), SS_PATHELLIPSIS, 16, 180, 250, 20);
+    bDir = Make(L"BUTTON", L"Folder...", 0, 274, 176, 86, 26, 3);
+    bRec = Make(L"BUTTON", L"RECORD", 0, 16, 214, 220, 52, 1);
+    bStop = Make(L"BUTTON", L"STOP", WS_DISABLED, 244, 214, 116, 52, 2);
+    sStat = Make(L"STATIC", L"Ready. Ctrl+Shift+F9 starts/stops.", 0, 16, 280, 350, 100);
+    if (!RegisterHotKey(win, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9)) SetWindowTextW(sStat, L"Ctrl+Shift+F9 is taken by another app.");
+    ShowWindow(win, show);
+    MSG msg; while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}
