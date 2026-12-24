@@ -15,6 +15,8 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <deque>
+#include <mutex>
 #include <map>
 #include <string>
 #include <thread>
@@ -49,7 +51,8 @@ static void Check(HRESULT hr, const wchar_t* what) {
 static void Post(UINT m, const std::wstring& s) { PostMessageW(win, m, 0, (LPARAM)new std::wstring(s)); }
 
 struct Audio {
-    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<short> fifo;
+    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<short> fifo; // starts at the next sample to be written
+    double origin = 0; // recording start in 100 ns units
     void Open(bool loopback) {
         ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDevice> dev;
         OK(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)));
@@ -61,20 +64,27 @@ struct Audio {
         OK(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10000000, 0, &f, nullptr));
         OK(client->GetService(IID_PPV_ARGS(&cap)));
     }
-    void Drain() {
+    void Drain(long long done) {
         UINT32 n = 0;
         while (SUCCEEDED(cap->GetNextPacketSize(&n)) && n) {
-            BYTE* p; DWORD fl;
-            OK(cap->GetBuffer(&p, &n, &fl, nullptr, nullptr));
-            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) fifo.insert(fifo.end(), n * 2, 0);
-            else fifo.insert(fifo.end(), (short*)p, (short*)p + n * 2);
+            BYTE* p; DWORD fl; UINT64 qpc = 0;
+            OK(cap->GetBuffer(&p, &n, &fl, nullptr, &qpc));
+            long long skip = 0;
+            if (!(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+                // place the packet by its capture time: pad gaps, cut overlaps
+                long long gap = (long long)((qpc - origin) * 0.0048) - (done + (long long)fifo.size() / 2);
+                if (gap > 480) fifo.insert(fifo.end(), (size_t)gap * 2, 0);
+                else if (gap < -480) skip = std::min((long long)n, -gap);
+            }
+            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) fifo.insert(fifo.end(), (size_t)(n - skip) * 2, 0);
+            else fifo.insert(fifo.end(), (short*)p + skip * 2, (short*)p + n * 2);
             cap->ReleaseBuffer(n);
         }
     }
 };
 
 static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, long long& done, long long target, long long least = 4800) {
-    for (auto& a : src) a.Drain();
+    for (auto& a : src) a.Drain(done);
     long long n = target - done;
     if (n < least) return;
     ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
@@ -89,7 +99,6 @@ static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, 
     buf->Unlock(); buf->SetCurrentLength((DWORD)n * 4);
     for (auto& a : src) {
         a.fifo.erase(a.fifo.begin(), a.fifo.begin() + std::min(a.fifo.size(), (size_t)n * 2));
-        if (a.fifo.size() > 28800) a.fifo.erase(a.fifo.begin(), a.fifo.end() - 9600); // limit drift
     }
     OK(MFCreateSample(&s)); s->AddBuffer(buf.Get());
     s->SetSampleTime(done * 10000000 / 48000); s->SetSampleDuration(n * 10000000 / 48000);
@@ -126,7 +135,7 @@ static void Record(Cfg c) {
     // screen is about as fast as the target (e.g. 60.06 Hz): keep every frame
     DXGI_RATIONAL hz = dd.ModeDesc.RefreshRate;
     bool every = hz.Denominator && hz.Numerator <= 1.02 * c.fps * hz.Denominator;
-    long long missed = 0;
+    std::atomic<long long> missed{0}, captured{0};
     UINT oh = c.height && (UINT)c.height < H ? c.height : H & ~1u;
     UINT ow = (UINT)((unsigned long long)W * oh / H) & ~1u;
 
@@ -220,36 +229,75 @@ static void Record(Cfg c) {
     for (auto& a : src) OK(a.client->Start());
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     LARGE_INTEGER freq, start, now; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
-    long long audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
-    double lastStat = 0, elapsed = 0, lastPts = -1, nextAt = 0, lastPresent = 0;
+    long long audioDone = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
+    double lastStat = 0, elapsed = 0, lastPts = -1;
     SYSTEM_INFO si; GetSystemInfo(&si);
+
+    for (auto& a : src) a.origin = start.QuadPart * (1e7 / freq.QuadPart);
+    ComPtr<ID3D11Texture2D> ring[8];
+    D3D11_TEXTURE2D_DESC rd; clean->GetDesc(&rd);
+    for (auto& r : ring) OK(dev->CreateTexture2D(&rd, nullptr, &r));
+    std::mutex mx; std::deque<std::pair<int, double>> ready; std::vector<int> spare{ 0,1,2,3,4,5,6,7 };
+    int cur = -1;
+    std::atomic<bool> quit{ false }, changed{ false };
+    struct Joiner { std::atomic<bool>& q; std::thread t; ~Joiner() { q = true; if (t.joinable()) t.join(); } };
+    Joiner grab{ quit, std::thread([&] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        double step = 1.0 / c.fps, nextAt = 0, sent = -1, lastPresent = 0;
+        while (!quit) {
+            if (!dup) output1->DuplicateOutput(dev.Get(), &dup);
+            DXGI_OUTDUPL_FRAME_INFO fi; ComPtr<IDXGIResource> res;
+            HRESULT hr = dup ? dup->AcquireNextFrame(0, &fi, &res) : DXGI_ERROR_WAIT_TIMEOUT;
+            if (FAILED(hr)) {
+                if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
+                LARGE_INTEGER nap; nap.QuadPart = -20000;
+                if (tick && SetWaitableTimer(tick, &nap, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tick, INFINITE);
+                else Sleep(2);
+                continue;
+            }
+            double p = -1;
+            if (fi.LastPresentTime.QuadPart) {
+                ComPtr<ID3D11Texture2D> tex; res.As(&tex);
+                D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+                if (d.Width != W || d.Height != H) { changed = true; dup->ReleaseFrame(); break; }
+                if (captured && fi.AccumulatedFrames > 1) missed += fi.AccumulatedFrames - 1;
+                ctx->CopyResource(clean.Get(), tex.Get()); captured++;
+                double t = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
+                if (every || t >= nextAt - step * 0.25) p = t;
+                lastPresent = t;
+            } else if (fi.LastMouseUpdateTime.QuadPart && fi.PointerPosition.Visible) {
+                double t = double(fi.LastMouseUpdateTime.QuadPart - start.QuadPart) / freq.QuadPart;
+                if (t - lastPresent > step * 2 && t >= nextAt - step * 0.25) p = t;
+            }
+            if (p > sent) {
+                std::lock_guard<std::mutex> lock(mx);
+                if (spare.empty()) missed++;
+                else {
+                    int i = spare.back(); spare.pop_back();
+                    ctx->CopyResource(ring[i].Get(), clean.Get());
+                    ready.push_back({ i, p });
+                    sent = p; nextAt = std::max(nextAt + step, p + step * 0.5);
+                }
+            }
+            dup->ReleaseFrame();
+        }
+        if (tick) CloseHandle(tick);
+    }) };
 
     while (!stopFlag) {
         QueryPerformanceCounter(&now);
         elapsed = double(now.QuadPart - start.QuadPart) / freq.QuadPart;
-        double pts = -1, step = 1.0 / c.fps;
-
-        if (!dup) output1->DuplicateOutput(dev.Get(), &dup);
-        if (dup) {
-            DXGI_OUTDUPL_FRAME_INFO fi; ComPtr<IDXGIResource> res;
-            HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
-            if (SUCCEEDED(hr)) {
-                ComPtr<ID3D11Texture2D> tex; res.As(&tex);
-                if (fi.LastPresentTime.QuadPart) {
-                    D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
-                    if (d.Width != W || d.Height != H) throw std::wstring(L"Display resolution changed; recording stopped.");
-                    if (captured && fi.AccumulatedFrames > 1) missed += fi.AccumulatedFrames - 1;
-                    ctx->CopyResource(clean.Get(), tex.Get()); captured++;
-                    double p = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
-                    if ((every || p >= nextAt - step * 0.25) && p > lastPts) pts = p;
-                    lastPresent = p;
-                } else if (fi.LastMouseUpdateTime.QuadPart && fi.PointerPosition.Visible) {
-                    // cursor moved on an otherwise still screen
-                    double p = double(fi.LastMouseUpdateTime.QuadPart - start.QuadPart) / freq.QuadPart;
-                    if (p - lastPresent > step * 2 && p >= nextAt - step * 0.25 && p > lastPts) pts = p;
-                }
-                dup->ReleaseFrame();
-            } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
+        double pts = -1;
+        if (changed) throw std::wstring(L"Display resolution changed; recording stopped.");
+        {
+            std::lock_guard<std::mutex> lock(mx);
+            if (!ready.empty()) {
+                if (cur >= 0) spare.push_back(cur);
+                cur = ready.front().first;
+                if (ready.front().second > lastPts) pts = ready.front().second;
+                ready.pop_front();
+            }
         }
 
         if (pts < 0 && elapsed - std::max(lastPts, 0.0) >= 0.1) pts = elapsed; // still screen
@@ -259,7 +307,6 @@ static void Record(Cfg c) {
             else Sleep(4);
         } else {
         lastPts = pts;
-        nextAt = std::max(nextAt + step, pts + step * 0.5);
         ComPtr<IMFSample> sample;
         HRESULT hr = pool->AllocateSample(&sample);
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
@@ -268,7 +315,7 @@ static void Record(Cfg c) {
             CURSORINFO ci{ sizeof(ci) }; DXGI_OUTPUT_DESC od; output->GetDesc(&od);
             ComPtr<IDXGISurface1> surf; HDC dc;
             bool cursor = GetCursorInfo(&ci) && ci.flags == CURSOR_SHOWING;
-            if (cursor) ctx->CopyResource(comp.Get(), clean.Get()); // only copy when needed
+            if (cursor) ctx->CopyResource(comp.Get(), cur < 0 ? clean.Get() : ring[cur].Get()); // only copy when needed
             if (cursor && SUCCEEDED(comp.As(&surf)) && SUCCEEDED(surf->GetDC(FALSE, &dc))) {
                 ICONINFO ii;
                 if (GetIconInfo(ci.hCursor, &ii)) {
@@ -292,7 +339,7 @@ static void Record(Cfg c) {
             written++;
         }
         }
-        if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, std::max(0LL, (long long)((elapsed - 0.1) * 48000)));
+        if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, std::max(0LL, (long long)((elapsed - 0.2) * 48000)));
 
         if (elapsed - lastStat >= 1) {
             FILETIME a, b, k, u; GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u);
@@ -302,17 +349,17 @@ static void Record(Cfg c) {
             unsigned long long size = (unsigned long long)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
             wchar_t s[300];
             swprintf_s(s, L"REC %02d:%02d  hardware H.264 %ux%u\nCapture %.0f fps   Encode %.0f fps   Dropped %lld   Missed %lld\nAvg %.1f Mbps   CPU %.1f%%",
-                (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured - lastCap) / span, (written - lastWr) / span, dropped, missed,
+                (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured.load() - lastCap) / span, (written - lastWr) / span, dropped, missed.load(),
                 size * 8 / elapsed / 1e6, (cpu - lastCpu) / (span * 1e7 * si.dwNumberOfProcessors) * 100);
             Post(WM_STAT, s);
-            lastStat = elapsed; lastCap = captured; lastWr = written; lastCpu = cpu;
+            lastStat = elapsed; lastCap = captured.load(); lastWr = written; lastCpu = cpu;
         }
     }
     if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, (long long)((lastPts + 1.0 / c.fps) * 48000), 1);
     for (auto& a : src) a.client->Stop();
     if (timer) CloseHandle(timer);
     OK(writer->Finalize());
-    Post(WM_STAT, L"Saved " + path + L"\nDropped frames: " + std::to_wstring(dropped) + L"   Missed: " + std::to_wstring(missed));
+    Post(WM_STAT, L"Saved " + path + L"\nDropped frames: " + std::to_wstring(dropped) + L"   Missed: " + std::to_wstring(missed.load()));
 }
 
 static int Sel(HWND h) { return (int)SendMessageW(h, CB_GETCURSEL, 0, 0); }
