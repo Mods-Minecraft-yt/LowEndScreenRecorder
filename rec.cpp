@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,10 +73,10 @@ struct Audio {
     }
 };
 
-static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, long long& done, long long target) {
+static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, long long& done, long long target, long long least = 4800) {
     for (auto& a : src) a.Drain();
     long long n = target - done;
-    if (n < 480) return;
+    if (n < least) return;
     ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
     OK(MFCreateMemoryBuffer((DWORD)n * 4, &buf));
     OK(buf->Lock(&p, nullptr, nullptr));
@@ -118,6 +119,7 @@ static void Record(Cfg c) {
     ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
     OK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx));
     ComPtr<ID3D11Multithread> mt; OK(dev.As(&mt)); mt->SetMultithreadProtected(TRUE);
+    ComPtr<IDXGIDevice> xd; if (SUCCEEDED(dev.As(&xd))) xd->SetGPUThreadPriority(5);
     ComPtr<IDXGIOutputDuplication> dup; OK(output1->DuplicateOutput(dev.Get(), &dup));
     DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
     UINT W = dd.ModeDesc.Width, H = dd.ModeDesc.Height;
@@ -171,7 +173,8 @@ static void Record(Cfg c) {
     ComPtr<IMFAttributes> ep; OK(MFCreateAttributes(&ep, 3));
     ep->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
     ep->SetUINT32(CODECAPI_AVEncCommonMeanBitRate, c.mbps * 1000000);
-    ep->SetUINT32(CODECAPI_AVEncCommonQualityVsSpeed, 33); // favour speed
+    ep->SetUINT32(CODECAPI_AVEncCommonQualityVsSpeed, 0); // fastest
+    ep->SetUINT32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     OK(writer->SetInputMediaType(vs, vi.Get(), ep.Get()));
 
     ComPtr<IMFSinkWriterEx> ex; OK(writer.As(&ex));
@@ -206,12 +209,13 @@ static void Record(Cfg c) {
     pa->SetUINT32(MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET);
     OK(pool->InitializeSampleAllocatorEx(4, 8, pa.Get(), vi.Get()));
 
+    std::map<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorOutputView>> views;
     OK(writer->BeginWriting());
     for (auto& a : src) OK(a.client->Start());
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     LARGE_INTEGER freq, start, now; QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start);
     long long audioDone = 0, captured = 0, written = 0, dropped = 0, lastCap = 0, lastWr = 0, lastCpu = 0;
-    double lastStat = 0, elapsed = 0, lastPts = -1;
+    double lastStat = 0, elapsed = 0, lastPts = -1, nextAt = 0;
     SYSTEM_INFO si; GetSystemInfo(&si);
 
     while (!stopFlag) {
@@ -230,7 +234,7 @@ static void Record(Cfg c) {
                     if (d.Width != W || d.Height != H) throw std::wstring(L"Display resolution changed; recording stopped.");
                     ctx->CopyResource(clean.Get(), tex.Get()); captured++;
                     double p = std::max(0.0, double(fi.LastPresentTime.QuadPart - start.QuadPart) / freq.QuadPart);
-                    if (p - lastPts >= step * 0.75) pts = p;
+                    if (p >= nextAt - step * 0.25 && p > lastPts) pts = p;
                 }
                 dup->ReleaseFrame();
             } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.Reset(); // fullscreen switch: reopen
@@ -238,11 +242,12 @@ static void Record(Cfg c) {
 
         if (pts < 0 && elapsed - std::max(lastPts, 0.0) >= 0.1) pts = elapsed; // still screen
         if (pts < 0) { // nothing new: short nap
-            LARGE_INTEGER nap; nap.QuadPart = -20000;
+            LARGE_INTEGER nap; nap.QuadPart = -40000;
             if (timer && SetWaitableTimer(timer, &nap, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-            else Sleep(2);
+            else Sleep(4);
         } else {
         lastPts = pts;
+        nextAt = std::max(nextAt + step, pts + step * 0.5);
         ComPtr<IMFSample> sample;
         HRESULT hr = pool->AllocateSample(&sample);
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
@@ -263,8 +268,8 @@ static void Record(Cfg c) {
             OK(sample->GetBufferByIndex(0, &mb)); OK(mb.As(&gb));
             OK(gb->GetResource(IID_PPV_ARGS(&nv))); OK(gb->GetSubresourceIndex(&slice));
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{ D3D11_VPOV_DIMENSION_TEXTURE2D };
-            ComPtr<ID3D11VideoProcessorOutputView> ov;
-            OK(vdev->CreateVideoProcessorOutputView(nv.Get(), ve.Get(), &ovd, &ov));
+            auto& ov = views[nv.Get()];
+            if (!ov) OK(vdev->CreateVideoProcessorOutputView(nv.Get(), ve.Get(), &ovd, &ov));
             D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv.Get();
             OK(vctx->VideoProcessorBlt(vp.Get(), ov.Get(), 0, 1, &st));
             ComPtr<IMF2DBuffer> b2; DWORD bytes; OK(mb.As(&b2)); OK(b2->GetContiguousLength(&bytes)); mb->SetCurrentLength(bytes);
@@ -290,7 +295,7 @@ static void Record(Cfg c) {
             lastStat = elapsed; lastCap = captured; lastWr = written; lastCpu = cpu;
         }
     }
-    if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, (long long)((lastPts + 1.0 / c.fps) * 48000));
+    if (!src.empty()) WriteAudio(writer.Get(), as, src, audioDone, (long long)((lastPts + 1.0 / c.fps) * 48000), 1);
     for (auto& a : src) a.client->Stop();
     if (timer) CloseHandle(timer);
     OK(writer->Finalize());
@@ -309,6 +314,7 @@ static void Start() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED); MFStartup(MF_VERSION);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         try { Record(c); } catch (const std::wstring& e) { Post(WM_STAT, L"ERROR: " + e); }
         SetThreadExecutionState(ES_CONTINUOUS); MFShutdown(); CoUninitialize();
         PostMessageW(win, WM_DONE, 0, 0);
