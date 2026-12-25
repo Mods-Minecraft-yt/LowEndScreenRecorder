@@ -205,7 +205,6 @@ static void Record(Cfg c) {
     ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
     OK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx));
     ComPtr<ID3D11Multithread> mt; OK(dev.As(&mt)); mt->SetMultithreadProtected(TRUE);
-    ComPtr<IDXGIDevice> xd; if (SUCCEEDED(dev.As(&xd))) xd->SetGPUThreadPriority(5);
     ComPtr<IDXGIOutputDuplication> dup; OK(output1->DuplicateOutput(dev.Get(), &dup));
     DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
     UINT W = dd.ModeDesc.Width, H = dd.ModeDesc.Height;
@@ -318,7 +317,7 @@ static void Record(Cfg c) {
     std::atomic<bool> quit{ false }, changed{ false };
     struct Joiner { std::atomic<bool>& q; std::thread t; ~Joiner() { q = true; if (t.joinable()) t.join(); } };
     Joiner grab{ quit, std::thread([&] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         double period = hz.Numerator ? double(hz.Denominator) / hz.Numerator : 1.0 / c.fps;
         double step = 1.0 / c.fps, nextAt = 0, sent = -1, lastPresent = 0;
@@ -454,7 +453,6 @@ static void Start() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(nullptr, COINIT_MULTITHREADED); MFStartup(MF_VERSION);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         try { Record(c); } catch (const std::wstring& e) { Post(WM_STAT, L"ERROR: " + e); }
         SetThreadExecutionState(ES_CONTINUOUS); MFShutdown(); CoUninitialize();
         PostMessageW(win, WM_DONE, 0, 0);
