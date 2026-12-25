@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -15,6 +16,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <deque>
 #include <mutex>
 #include <map>
@@ -22,6 +24,7 @@
 #include <thread>
 #include <vector>
 #pragma comment(lib,"d3d11")
+#pragma comment(lib,"d3dcompiler")
 #pragma comment(lib,"dxgi")
 #pragma comment(lib,"mf")
 #pragma comment(lib,"mfplat")
@@ -111,6 +114,80 @@ static ComPtr<IMFMediaType> Type(REFGUID major, REFGUID sub) {
     t->SetGUID(MF_MT_MAJOR_TYPE, major); t->SetGUID(MF_MT_SUBTYPE, sub); return t;
 }
 
+struct Pointer {
+    struct Shape { ComPtr<ID3D11ShaderResourceView> view; int w, h, hx, hy; };
+    ID3D11Device* dev; ID3D11DeviceContext* ctx; RECT screen;
+    ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11RenderTargetView> target;
+    std::map<HCURSOR, Shape> shapes;
+    void Init(ID3D11Device* d, ID3D11DeviceContext* c, ID3D11Texture2D* out, RECT r) {
+        dev = d; ctx = c; screen = r;
+        static const char code[] =
+            "Texture2D t; SamplerState s; struct V { float4 p : SV_Position; float2 u : TEXCOORD; };"
+            "V vs(uint i : SV_VertexID) { V o; o.u = float2(i & 1, i >> 1); o.p = float4(o.u.x * 2 - 1, 1 - o.u.y * 2, 0, 1); return o; }"
+            "float4 ps(V i) : SV_Target { return t.Sample(s, i.u); }";
+        ComPtr<ID3DBlob> v, p;
+        OK(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &v, nullptr));
+        OK(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &p, nullptr));
+        OK(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs));
+        OK(dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps));
+        D3D11_BLEND_DESC b{};
+        b.RenderTarget[0] = { TRUE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD,
+                              D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL };
+        OK(dev->CreateBlendState(&b, &blend));
+        OK(dev->CreateRenderTargetView(out, nullptr, &target));
+    }
+    Shape Load(HCURSOR cursor) {
+        Shape out{}; ICONINFO ii; BITMAP bm{};
+        if (!GetIconInfo(cursor, &ii)) return out;
+        GetObjectW(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof(bm), &bm);
+        out.w = bm.bmWidth; out.h = ii.hbmColor ? bm.bmHeight : bm.bmHeight / 2;
+        out.hx = ii.xHotspot; out.hy = ii.yHotspot;
+        DeleteObject(ii.hbmMask); if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (out.w <= 0 || out.h <= 0) return out;
+        BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), out.w, -out.h, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib) { DeleteDC(dc); return out; }
+        HGDIOBJ old = SelectObject(dc, dib);
+        RECT all{ 0, 0, out.w, out.h };
+        auto draw = [&](int brush) {
+            FillRect(dc, &all, (HBRUSH)GetStockObject(brush));
+            DrawIconEx(dc, 0, 0, cursor, out.w, out.h, 0, nullptr, DI_NORMAL);
+            GdiFlush();
+        };
+        size_t n = (size_t)out.w * out.h * 4;
+        draw(BLACK_BRUSH);
+        std::vector<BYTE> px((BYTE*)bits, (BYTE*)bits + n);
+        draw(WHITE_BRUSH);
+        for (size_t i = 0; i < n; i += 4) // difference between the two gives transparency
+            px[i + 3] = (BYTE)(255 - std::max(0, std::min(255, ((BYTE*)bits)[i + 1] - px[i + 1])));
+        SelectObject(dc, old); DeleteObject(dib); DeleteDC(dc);
+        D3D11_TEXTURE2D_DESC td{ (UINT)out.w, (UINT)out.h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+        D3D11_SUBRESOURCE_DATA data{ px.data(), (UINT)out.w * 4, 0 };
+        ComPtr<ID3D11Texture2D> tex;
+        if (SUCCEEDED(dev->CreateTexture2D(&td, &data, &tex))) dev->CreateShaderResourceView(tex.Get(), nullptr, &out.view);
+        return out;
+    }
+    void Draw(const CURSORINFO& ci) {
+        auto it = shapes.find(ci.hCursor);
+        if (it == shapes.end()) it = shapes.emplace(ci.hCursor, Load(ci.hCursor)).first;
+        const Shape& s = it->second;
+        if (!s.view) return;
+        D3D11_VIEWPORT vp{ float(ci.ptScreenPos.x - screen.left - s.hx), float(ci.ptScreenPos.y - screen.top - s.hy), float(s.w), float(s.h), 0, 1 };
+        ctx->RSSetViewports(1, &vp);
+        ctx->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+        ctx->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx->VSSetShader(vs.Get(), nullptr, 0);
+        ctx->PSSetShader(ps.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, s.view.GetAddressOf());
+        ctx->Draw(4, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+};
+
 static void Record(Cfg c) {
     // Hardware encoder must exist; never fall back to software.
     MFT_REGISTER_TYPE_INFO in{ MFMediaType_Video, MFVideoFormat_NV12 }, outInfo{ MFMediaType_Video, MFVideoFormat_H264 };
@@ -142,7 +219,6 @@ static void Record(Cfg c) {
     D3D11_TEXTURE2D_DESC td{ W, H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1,0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
     ComPtr<ID3D11Texture2D> clean, comp;
     OK(dev->CreateTexture2D(&td, nullptr, &clean));
-    td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
     OK(dev->CreateTexture2D(&td, nullptr, &comp));
 
     ComPtr<ID3D11VideoDevice> vdev; ComPtr<ID3D11VideoContext> vctx; OK(dev.As(&vdev)); OK(ctx.As(&vctx));
@@ -244,6 +320,7 @@ static void Record(Cfg c) {
     Joiner grab{ quit, std::thread([&] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        double period = hz.Numerator ? double(hz.Denominator) / hz.Numerator : 1.0 / c.fps;
         double step = 1.0 / c.fps, nextAt = 0, sent = -1, lastPresent = 0;
         while (!quit) {
             if (!dup) output1->DuplicateOutput(dev.Get(), &dup);
@@ -270,20 +347,29 @@ static void Record(Cfg c) {
                 double t = double(fi.LastMouseUpdateTime.QuadPart - start.QuadPart) / freq.QuadPart;
                 if (t - lastPresent > step * 2 && t >= nextAt - step * 0.25) p = t;
             }
-            if (p > sent) {
+            if (p >= 0 && p > sent - period * 0.5) {
+                // space timestamps by whole screen refreshes, drifting slowly toward the real time
+                double at = p;
+                if (sent >= 0) {
+                    at = sent + std::max(1LL, std::llround((p - sent) / period)) * period;
+                    at += (p - at) * 0.02;
+                }
                 std::lock_guard<std::mutex> lock(mx);
                 if (spare.empty()) missed++;
                 else {
                     int i = spare.back(); spare.pop_back();
                     ctx->CopyResource(ring[i].Get(), clean.Get());
-                    ready.push_back({ i, p });
-                    sent = p; nextAt = std::max(nextAt + step, p + step * 0.5);
+                    ready.push_back({ i, at });
+                    sent = at; nextAt = std::max(nextAt + step, p + step * 0.5);
                 }
             }
             dup->ReleaseFrame();
         }
         if (tick) CloseHandle(tick);
     }) };
+
+    DXGI_OUTPUT_DESC od; OK(output->GetDesc(&od));
+    Pointer pointer; pointer.Init(dev.Get(), ctx.Get(), comp.Get(), od.DesktopCoordinates);
 
     while (!stopFlag) {
         QueryPerformanceCounter(&now);
@@ -312,17 +398,11 @@ static void Record(Cfg c) {
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) dropped++;
         else {
             Check(hr, L"AllocateSample");
-            CURSORINFO ci{ sizeof(ci) }; DXGI_OUTPUT_DESC od; output->GetDesc(&od);
-            ComPtr<IDXGISurface1> surf; HDC dc;
+            CURSORINFO ci{ sizeof(ci) };
             bool cursor = GetCursorInfo(&ci) && ci.flags == CURSOR_SHOWING;
-            if (cursor) ctx->CopyResource(comp.Get(), cur < 0 ? clean.Get() : ring[cur].Get()); // only copy when needed
-            if (cursor && SUCCEEDED(comp.As(&surf)) && SUCCEEDED(surf->GetDC(FALSE, &dc))) {
-                ICONINFO ii;
-                if (GetIconInfo(ci.hCursor, &ii)) {
-                    DrawIconEx(dc, ci.ptScreenPos.x - od.DesktopCoordinates.left - (int)ii.xHotspot, ci.ptScreenPos.y - od.DesktopCoordinates.top - (int)ii.yHotspot, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-                    DeleteObject(ii.hbmMask); if (ii.hbmColor) DeleteObject(ii.hbmColor);
-                }
-                surf->ReleaseDC(nullptr);
+            if (cursor) {
+                ctx->CopyResource(comp.Get(), cur < 0 ? clean.Get() : ring[cur].Get());
+                pointer.Draw(ci);
             }
             ComPtr<IMFMediaBuffer> mb; ComPtr<IMFDXGIBuffer> gb; ComPtr<ID3D11Texture2D> nv; UINT slice;
             OK(sample->GetBufferByIndex(0, &mb)); OK(mb.As(&gb));
