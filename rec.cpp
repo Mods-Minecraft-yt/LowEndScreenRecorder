@@ -16,6 +16,10 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <complex>
+#include <cstring>
+#include <memory>
+#include <uxtheme.h>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -36,10 +40,13 @@
 #pragma comment(lib,"gdi32")
 #pragma comment(lib,"shell32")
 #pragma comment(lib,"dwmapi")
+#pragma comment(lib,"uxtheme")
 #pragma comment(lib,"uuid")
 using Microsoft::WRL::ComPtr;
 
-struct Cfg { int monitor, fps, mbps, height, audio; std::wstring dir; };
+struct Cfg { int monitor, fps, mbps, height, audio; std::wstring dir, mic; bool denoise, separate; };
+static HWND lMic, cMic, kClean, kSep;
+static std::vector<std::wstring> micIds;
 static HWND win, cMon, cFps, cRate, cRes, cAud, bRec, bStop, bDir, sDir, sStat;
 static std::atomic<bool> stopFlag, running;
 static std::thread worker;
@@ -53,18 +60,102 @@ static void Check(HRESULT hr, const wchar_t* what) {
 #define OK(x) Check((x), L#x)
 static void Post(UINT m, const std::wstring& s) { PostMessageW(win, m, 0, (LPARAM)new std::wstring(s)); }
 
+//DSP-BEGIN
+struct Denoise { // spectral noise suppressor, 48 kHz mono, output delayed by N samples
+    static const int N = 1024, H = 256, B = N / 2 + 1;
+    float win[N], in[N] = {}, ola[N] = {}, out[H] = {}, S[B] = {}, noise[B] = {}, gain[B] = {}, last[B] = {};
+    int pos = 0, frames = 0;
+    Denoise() { for (int i = 0; i < N; i++) win[i] = std::sqrt(0.5f - 0.5f * std::cos(6.2831853f * i / N)); }
+    static void Fft(std::complex<float>* a) {
+        for (int i = 1, j = 0; i < N; i++) {
+            int bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        for (int len = 2; len <= N; len <<= 1) {
+            std::complex<float> step = std::polar(1.0f, -6.2831853f / len);
+            for (int i = 0; i < N; i += len) {
+                std::complex<float> w = 1;
+                for (int k = 0; k < len / 2; k++, w *= step) {
+                    auto u = a[i + k], v = a[i + k + len / 2] * w;
+                    a[i + k] = u + v; a[i + k + len / 2] = u - v;
+                }
+            }
+        }
+    }
+    void Frame() {
+        std::complex<float> a[N]; float energy = 0;
+        for (int i = 0; i < N; i++) { a[i] = in[i] * win[i]; energy += in[i] * in[i]; }
+        Fft(a);
+        bool learn = energy > 1e-6f && ++frames > 3; // ignore digital silence and start-up
+        for (int k = 0; k < B; k++) {
+            float P = std::norm(a[k]);
+            if (learn) {
+                S[k] = frames == 4 ? P : 0.8f * S[k] + 0.2f * P;
+                noise[k] = frames == 4 || S[k] < noise[k] ? S[k] : noise[k] * 1.002f;
+            }
+            float post = P / (2 * noise[k] + 1e-12f);
+            float prio = 0.98f * gain[k] * gain[k] * last[k] + 0.02f * std::fmax(post - 1, 0.0f);
+            gain[k] = prio / (1 + prio); last[k] = post;
+            a[k] *= k < 2 ? 0 : std::fmax(gain[k], 0.12f); // at most about 18 dB cut; rumble removed
+            if (k && k < N / 2) a[N - k] = std::conj(a[k]);
+        }
+        for (auto& v : a) v = std::conj(v);
+        Fft(a);
+        for (int i = 0; i < N; i++) ola[i] += a[i].real() / N * win[i] * 0.5f;
+        std::memcpy(out, ola, sizeof(out));
+        std::memmove(ola, ola + H, (N - H) * sizeof(float)); std::memset(ola + N - H, 0, sizeof(out));
+        std::memmove(in, in + H, (N - H) * sizeof(float));
+    }
+    float Process(float x) {
+        float y = out[pos]; in[N - H + pos] = x;
+        if (++pos == H) { Frame(); pos = 0; }
+        return y;
+    }
+};
+//DSP-END
+
+struct Wav { // 32-bit float stereo
+    FILE* f = nullptr; DWORD bytes = 0;
+    void Put(const void* p, size_t n) { fwrite(p, 1, n, f); }
+    void Header() {
+        DWORD riff = 36 + bytes, size = 16, rate = 48000, bps = 384000; WORD tag = 3, ch = 2, block = 8, bits = 32;
+        Put("RIFF", 4); Put(&riff, 4); Put("WAVEfmt ", 8); Put(&size, 4); Put(&tag, 2); Put(&ch, 2);
+        Put(&rate, 4); Put(&bps, 4); Put(&block, 2); Put(&bits, 2); Put("data", 4); Put(&bytes, 4);
+    }
+    void Open(const std::wstring& path) {
+        if (_wfopen_s(&f, path.c_str(), L"wb")) throw std::wstring(L"Could not create " + path);
+        Header();
+    }
+    void Write(const std::vector<float>& v) { if (f) { Put(v.data(), v.size() * 4); bytes += (DWORD)v.size() * 4; } }
+    ~Wav() { if (f) { fseek(f, 0, SEEK_SET); Header(); fclose(f); } }
+};
+
 struct Audio {
-    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<short> fifo; // starts at the next sample to be written
+    ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<float> fifo; // starts at the next sample to be written
     double origin = 0; // recording start in 100 ns units
-    void Open(bool loopback) {
+    bool mic = false;
+    std::unique_ptr<Denoise> dn; std::unique_ptr<Wav> raw, clean;
+    void Open(bool loopback, const std::wstring& id) {
         ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDevice> dev;
         OK(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)));
-        OK(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev));
-        OK(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)client.GetAddressOf()));
-        WAVEFORMATEX f{ WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+        if (!loopback && !id.empty()) OK(en->GetDevice(id.c_str(), &dev));
+        else OK(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev));
+        WAVEFORMATEX f{ WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0 };
         DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-        OK(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10000000, 0, &f, nullptr));
+        mic = !loopback;
+        HRESULT hr = E_FAIL;
+        for (int tryRaw = mic ? 1 : 0; tryRaw >= 0 && FAILED(hr); tryRaw--) { // unprocessed mic if the driver allows
+            client.Reset();
+            OK(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)client.GetAddressOf()));
+            ComPtr<IAudioClient2> c2;
+            if (tryRaw && SUCCEEDED(client.As(&c2))) {
+                AudioClientProperties p{ sizeof(p), FALSE, AudioCategory_Other, AUDCLNT_STREAMOPTIONS_RAW };
+                c2->SetClientProperties(&p);
+            }
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10000000, 0, &f, nullptr);
+        }
+        Check(hr, L"Opening audio device");
         OK(client->GetService(IID_PPV_ARGS(&cap)));
     }
     void Drain(long long done) {
@@ -76,11 +167,11 @@ struct Audio {
             if (!(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
                 // place the packet by its capture time: pad gaps, cut overlaps
                 long long gap = (long long)((qpc - origin) * 0.0048) - (done + (long long)fifo.size() / 2);
-                if (gap > 480) fifo.insert(fifo.end(), (size_t)gap * 2, 0);
+                if (gap > 480) fifo.insert(fifo.end(), (size_t)gap * 2, 0.0f);
                 else if (gap < -480) skip = std::min((long long)n, -gap);
             }
-            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) fifo.insert(fifo.end(), (size_t)(n - skip) * 2, 0);
-            else fifo.insert(fifo.end(), (short*)p + skip * 2, (short*)p + n * 2);
+            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) fifo.insert(fifo.end(), (size_t)(n - skip) * 2, 0.0f);
+            else fifo.insert(fifo.end(), (float*)p + skip * 2, (float*)p + n * 2);
             cap->ReleaseBuffer(n);
         }
     }
@@ -90,19 +181,22 @@ static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, 
     for (auto& a : src) a.Drain(done);
     long long n = target - done;
     if (n < least) return;
+    std::vector<float> mix((size_t)n * 2, 0.0f);
+    for (auto& a : src) {
+        std::vector<float> x((size_t)n * 2, 0.0f);
+        size_t have = std::min(a.fifo.size(), x.size());
+        std::copy(a.fifo.begin(), a.fifo.begin() + have, x.begin());
+        a.fifo.erase(a.fifo.begin(), a.fifo.begin() + have);
+        if (a.raw) a.raw->Write(x);
+        if (a.dn) for (size_t i = 0; i < x.size(); i += 2) x[i] = x[i + 1] = a.dn->Process((x[i] + x[i + 1]) * 0.5f);
+        if (a.clean) a.clean->Write(x);
+        for (size_t i = 0; i < x.size(); i++) mix[i] += x[i];
+    }
     ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
     OK(MFCreateMemoryBuffer((DWORD)n * 4, &buf));
     OK(buf->Lock(&p, nullptr, nullptr));
-    short* out = (short*)p;
-    for (long long i = 0; i < n * 2; i++) {
-        int v = 0;
-        for (auto& a : src) if (i < (long long)a.fifo.size()) v += a.fifo[(size_t)i];
-        out[i] = (short)std::max(-32768, std::min(32767, v));
-    }
+    for (size_t i = 0; i < mix.size(); i++) ((short*)p)[i] = (short)(std::max(-1.0f, std::min(1.0f, mix[i])) * 32767);
     buf->Unlock(); buf->SetCurrentLength((DWORD)n * 4);
-    for (auto& a : src) {
-        a.fifo.erase(a.fifo.begin(), a.fifo.begin() + std::min(a.fifo.size(), (size_t)n * 2));
-    }
     OK(MFCreateSample(&s)); s->AddBuffer(buf.Get());
     s->SetSampleTime(done * 10000000 / 48000); s->SetSampleDuration(n * 10000000 / 48000);
     OK(w->WriteSample(stream, s.Get()));
@@ -277,8 +371,16 @@ static void Record(Cfg c) {
     if (!hardware) throw std::wstring(L"Windows chose a software encoder; stopped. Update the Intel driver or lower resolution/FPS.");
 
     std::vector<Audio> src;
-    if (c.audio & 1) { src.emplace_back(); src.back().Open(true); }
-    if (c.audio & 2) { src.emplace_back(); src.back().Open(false); }
+    if (c.audio & 1) { src.emplace_back(); src.back().Open(true, L""); }
+    if (c.audio & 2) { src.emplace_back(); src.back().Open(false, c.mic);
+        Audio& m = src.back();
+        if (c.separate) {
+            std::wstring base = path.substr(0, path.size() - 4);
+            m.raw.reset(new Wav); m.raw->Open(base + L"_mic_raw.wav");
+            if (c.denoise) { m.clean.reset(new Wav); m.clean->Open(base + L"_mic_clean.wav"); }
+        }
+        if (c.denoise) { m.dn.reset(new Denoise); if (m.raw) m.raw->Write(std::vector<float>(Denoise::N * 2, 0.0f)); }
+    }
     if (!src.empty()) {
         auto ao = Type(MFMediaType_Audio, MFAudioFormat_AAC), ai = Type(MFMediaType_Audio, MFAudioFormat_PCM);
         for (auto* m : { ao.Get(), ai.Get() }) {
@@ -308,7 +410,7 @@ static void Record(Cfg c) {
     double lastStat = 0, elapsed = 0, lastPts = -1;
     SYSTEM_INFO si; GetSystemInfo(&si);
 
-    for (auto& a : src) a.origin = start.QuadPart * (1e7 / freq.QuadPart);
+    for (auto& a : src) a.origin = start.QuadPart * (1e7 / freq.QuadPart) + (a.dn ? Denoise::N * 1e7 / 48000 : 0);
     ComPtr<ID3D11Texture2D> ring[8];
     D3D11_TEXTURE2D_DESC rd; clean->GetDesc(&rd);
     for (auto& r : ring) OK(dev->CreateTexture2D(&rd, nullptr, &r));
@@ -446,6 +548,9 @@ static void Start() {
     if (running) return;
     const int fps[] = { 30,45,50,60 }, rate[] = { 12,20,30,50 }, res[] = { 0,900,720 };
     Cfg c{ Sel(cMon), fps[Sel(cFps)], rate[Sel(cRate)], res[Sel(cRes)], Sel(cAud), folder };
+    int m = Sel(cMic); if (m >= 0 && m < (int)micIds.size()) c.mic = micIds[m];
+    c.denoise = SendMessageW(kClean, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    c.separate = SendMessageW(kSep, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (worker.joinable()) worker.join();
     stopFlag = false; running = true;
     EnableWindow(bRec, FALSE); EnableWindow(bStop, TRUE); SetWindowTextW(sStat, L"Starting...");
@@ -470,12 +575,34 @@ static HWND Combo(const wchar_t* label, int y, std::initializer_list<const wchar
     SendMessageW(c, CB_SETCURSEL, def, 0); return c;
 }
 
+static void ShowMics() {
+    int old = Sel(cMic); std::wstring keep = old >= 0 && old < (int)micIds.size() ? micIds[old] : L"";
+    SendMessageW(cMic, CB_RESETCONTENT, 0, 0); micIds.clear();
+    ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDeviceCollection> list; UINT count = 0;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) &&
+        SUCCEEDED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, list.GetAddressOf()))) list->GetCount(&count);
+    const PROPERTYKEY friendly{ { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+    int pick = 0;
+    for (UINT i = 0; i < count; i++) {
+        ComPtr<IMMDevice> d; ComPtr<IPropertyStore> props; LPWSTR id = nullptr; PROPVARIANT v; PropVariantInit(&v);
+        if (FAILED(list->Item(i, &d)) || FAILED(d->GetId(&id))) continue;
+        if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &props))) props->GetValue(friendly, &v);
+        if (keep == id) pick = (int)micIds.size();
+        micIds.push_back(id);
+        SendMessageW(cMic, CB_ADDSTRING, 0, (LPARAM)(v.vt == VT_LPWSTR ? v.pwszVal : L"Microphone"));
+        PropVariantClear(&v); CoTaskMemFree(id);
+    }
+    SendMessageW(cMic, CB_SETCURSEL, pick, 0);
+    int show = (Sel(cAud) & 2) ? SW_SHOW : SW_HIDE;
+    for (HWND h : { lMic, cMic, kClean, kSep }) ShowWindow(h, show);
+}
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static HBRUSH dark = CreateSolidBrush(RGB(30, 30, 34));
     switch (m) {
     case WM_CTLCOLORSTATIC: SetTextColor((HDC)w, RGB(230, 230, 230)); SetBkColor((HDC)w, RGB(30, 30, 34)); return (LRESULT)dark;
     case WM_HOTKEY: if (running) stopFlag = true; else Start(); return 0;
     case WM_COMMAND:
+        if (LOWORD(w) == 4 && HIWORD(w) == CBN_SELCHANGE) ShowMics();
         if (LOWORD(w) == 1) Start();
         if (LOWORD(w) == 2) stopFlag = true;
         if (LOWORD(w) == 3) {
@@ -499,19 +626,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = L"LiteRec";
     wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 34)); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
-    win = CreateWindowW(L"LiteRec", L"LiteRec", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 392, 430, nullptr, nullptr, inst, nullptr);
+    win = CreateWindowW(L"LiteRec", L"LiteRec", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 392, 498, nullptr, nullptr, inst, nullptr);
     BOOL on = TRUE; DwmSetWindowAttribute(win, 20, &on, sizeof(on));
     cMon = Combo(L"Monitor", 12, { L"Display 1 (primary GPU)", L"Display 2" }, 0);
     cFps = Combo(L"FPS", 44, { L"30", L"45", L"50", L"60" }, 3);
     cRate = Combo(L"Quality", 76, { L"Low - 12 Mbps", L"Medium - 20 Mbps", L"High - 30 Mbps", L"Max - 50 Mbps" }, 2);
     cRes = Combo(L"Resolution", 108, { L"Original", L"900p", L"720p" }, 0);
     cAud = Combo(L"Audio", 140, { L"None", L"Desktop", L"Microphone", L"Desktop + Microphone" }, 1);
+    SetWindowLongPtrW(cAud, GWLP_ID, 4);
+    lMic = Make(L"STATIC", L"Mic", 0, 16, 176, 90, 20);
+    cMic = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 110, 172, 250, 200);
+    kClean = Make(L"BUTTON", L"Noise removal", BS_AUTOCHECKBOX, 16, 208, 130, 22);
+    kSep = Make(L"BUTTON", L"Save mic separately", BS_AUTOCHECKBOX, 160, 208, 200, 22);
+    SetWindowTheme(kClean, L"", L""); SetWindowTheme(kSep, L"", L"");
+    SendMessageW(kClean, BM_SETCHECK, BST_CHECKED, 0);
+    ShowMics();
     PWSTR v = nullptr; SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &v); folder = v ? v : L"."; CoTaskMemFree(v);
-    sDir = Make(L"STATIC", folder.c_str(), SS_PATHELLIPSIS, 16, 180, 250, 20);
-    bDir = Make(L"BUTTON", L"Folder...", 0, 274, 176, 86, 26, 3);
-    bRec = Make(L"BUTTON", L"RECORD", 0, 16, 214, 220, 52, 1);
-    bStop = Make(L"BUTTON", L"STOP", WS_DISABLED, 244, 214, 116, 52, 2);
-    sStat = Make(L"STATIC", L"Ready. Ctrl+Shift+F9 starts/stops.", 0, 16, 280, 350, 100);
+    sDir = Make(L"STATIC", folder.c_str(), SS_PATHELLIPSIS, 16, 248, 250, 20);
+    bDir = Make(L"BUTTON", L"Folder...", 0, 274, 244, 86, 26, 3);
+    bRec = Make(L"BUTTON", L"RECORD", 0, 16, 282, 220, 52, 1);
+    bStop = Make(L"BUTTON", L"STOP", WS_DISABLED, 244, 282, 116, 52, 2);
+    sStat = Make(L"STATIC", L"Ready. Ctrl+Shift+F9 starts/stops.", 0, 16, 348, 350, 100);
     if (!RegisterHotKey(win, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9)) SetWindowTextW(sStat, L"Ctrl+Shift+F9 is taken by another app.");
     ShowWindow(win, show);
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
