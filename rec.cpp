@@ -61,10 +61,44 @@ static void Check(HRESULT hr, const wchar_t* what) {
 static void Post(UINT m, const std::wstring& s) { PostMessageW(win, m, 0, (LPARAM)new std::wstring(s)); }
 
 //DSP-BEGIN
+struct Biquad { // peaking EQ
+    float b0, b1, b2, a1, a2, z1 = 0, z2 = 0;
+    Biquad(float hz, float q, float db) {
+        float A = std::pow(10.0f, db / 40), w = 6.2831853f * hz / 48000, al = std::sin(w) / (2 * q), a0 = 1 + al / A;
+        b0 = (1 + al * A) / a0; b1 = -2 * std::cos(w) / a0; b2 = (1 - al * A) / a0; a1 = b1; a2 = (1 - al / A) / a0;
+    }
+    float Process(float x) { float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+
+struct Voice { // EQ, auto level, gentle expander, compressor, limiter
+    Biquad mud{ 300, 1.0f, -3 }, presence{ 3500, 0.9f, 4 }, air{ 9000, 0.7f, 2 };
+    float env = 0, floor = 1e-6f, level = 3e-4f, gain = 8, gate = 1, comp = 0, peak = 0;
+    int hold = 0;
+    float Process(float x) {
+        x = air.Process(presence.Process(mud.Process(x)));
+        float p = x * x;
+        env += (p - env) * (p > env ? 0.004f : 0.0004f);
+        floor = std::fmax(std::fmin(floor * 1.000005f, env > 1e-9f ? env : floor), 1e-9f);
+        if (env > floor * 8 && env > 1e-7f) { hold = 19200; level += (env - level) * 0.00005f; } // talking; hold 0.4 s
+        else if (hold > 0) hold--;
+        float want = std::fmin(std::fmax(0.14f / std::sqrt(level + 1e-12f), 1.0f), 40.0f); // up to +32 dB
+        gain += (want - gain) * (want < gain ? 0.0005f : 0.00008f);
+        float open = hold ? 1.0f : 0.35f;
+        gate += (open - gate) * (open > gate ? 0.01f : 0.0002f);
+        float y = x * gain * gate, m = std::fabs(y);
+        comp += (m - comp) * (m > comp ? 0.01f : 0.0002f);
+        if (comp > 0.25f) y *= std::pow(0.25f / comp, 0.6f);
+        y *= 1.4f;
+        peak = std::fmax(std::fabs(y), peak * 0.9997f);
+        return peak > 0.89f ? y * (0.89f / peak) : y; // never clips
+    }
+};
+
 struct Denoise { // spectral noise suppressor, 48 kHz mono, output delayed by N samples
     static const int N = 1024, H = 256, B = N / 2 + 1;
     float win[N], in[N] = {}, ola[N] = {}, out[H] = {}, S[B] = {}, noise[B] = {}, gain[B] = {}, last[B] = {};
     int pos = 0, frames = 0;
+    Voice voice;
     Denoise() { for (int i = 0; i < N; i++) win[i] = std::sqrt(0.5f - 0.5f * std::cos(6.2831853f * i / N)); }
     static void Fft(std::complex<float>* a) {
         for (int i = 1, j = 0; i < N; i++) {
@@ -109,7 +143,7 @@ struct Denoise { // spectral noise suppressor, 48 kHz mono, output delayed by N 
     float Process(float x) {
         float y = out[pos]; in[N - H + pos] = x;
         if (++pos == H) { Frame(); pos = 0; }
-        return y;
+        return voice.Process(y);
     }
 };
 //DSP-END
@@ -145,7 +179,7 @@ struct Audio {
         if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         mic = !loopback;
         HRESULT hr = E_FAIL;
-        for (int tryRaw = mic ? 1 : 0; tryRaw >= 0 && FAILED(hr); tryRaw--) { // unprocessed mic if the driver allows
+        for (int tryRaw = 0; tryRaw >= 0 && FAILED(hr); tryRaw--) { // normal mic path, so the driver's boost applies
             client.Reset();
             OK(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)client.GetAddressOf()));
             ComPtr<IAudioClient2> c2;
@@ -190,7 +224,8 @@ static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, 
         if (a.raw) a.raw->Write(x);
         if (a.dn) for (size_t i = 0; i < x.size(); i += 2) x[i] = x[i + 1] = a.dn->Process((x[i] + x[i + 1]) * 0.5f);
         if (a.clean) a.clean->Write(x);
-        for (size_t i = 0; i < x.size(); i++) mix[i] += x[i];
+        float vol = !a.mic && src.size() > 1 ? 0.5f : 1.0f; // keep game sound under the voice
+        for (size_t i = 0; i < x.size(); i++) mix[i] += x[i] * vol;
     }
     ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
     OK(MFCreateMemoryBuffer((DWORD)n * 4, &buf));
@@ -636,7 +671,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetWindowLongPtrW(cAud, GWLP_ID, 4);
     lMic = Make(L"STATIC", L"Mic", 0, 16, 176, 90, 20);
     cMic = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 110, 172, 250, 200);
-    kClean = Make(L"BUTTON", L"Noise removal", BS_AUTOCHECKBOX, 16, 208, 130, 22);
+    kClean = Make(L"BUTTON", L"Studio voice", BS_AUTOCHECKBOX, 16, 208, 130, 22);
     kSep = Make(L"BUTTON", L"Save mic separately", BS_AUTOCHECKBOX, 160, 208, 200, 22);
     SetWindowTheme(kClean, L"", L""); SetWindowTheme(kSep, L"", L"");
     SendMessageW(kClean, BM_SETCHECK, BST_CHECKED, 0);
