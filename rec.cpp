@@ -71,24 +71,29 @@ struct Biquad { // peaking EQ
 };
 
 struct Voice { // EQ, auto level, gentle expander, compressor, limiter
-    Biquad mud{ 300, 1.0f, -3 }, presence{ 3500, 0.9f, 4 }, air{ 9000, 0.7f, 2 };
+    Biquad warmth{ 140, 0.9f, 3 }, mud{ 320, 1.0f, -4 }, presence{ 3500, 0.9f, 4 }, air{ 10000, 0.7f, 3 };
+    float sLow = 0, sEnv = 0;
     float env = 0, floor = 1e-6f, level = 3e-4f, gain = 8, gate = 1, comp = 0, peak = 0;
     int hold = 0;
     float Process(float x) {
-        x = air.Process(presence.Process(mud.Process(x)));
+        x = air.Process(presence.Process(mud.Process(warmth.Process(x))));
+        // de-esser: turn down harsh "s" sounds only
+        sLow += 0.48f * (x - sLow); float hiss = x - sLow;
+        sEnv += (std::fabs(hiss) - sEnv) * 0.01f;
+        if (sEnv * sEnv > env * 0.25f) x -= hiss * 0.5f;
         float p = x * x;
         env += (p - env) * (p > env ? 0.004f : 0.0004f);
         floor = std::fmax(std::fmin(floor * 1.000005f, env > 1e-9f ? env : floor), 1e-9f);
-        if (env > floor * 8 && env > 1e-7f) { hold = 19200; level += (env - level) * 0.00005f; } // talking; hold 0.4 s
+        if (env > floor * 8 && env > 1e-9f) { hold = 19200; level += (env - level) * 0.00005f; } // talking; hold 0.4 s
         else if (hold > 0) hold--;
-        float want = std::fmin(std::fmax(0.14f / std::sqrt(level + 1e-12f), 1.0f), 40.0f); // up to +32 dB
+        float want = std::fmin(std::fmax(0.2f / std::sqrt(level + 1e-12f), 1.0f), 200.0f); // up to +46 dB
         gain += (want - gain) * (want < gain ? 0.0005f : 0.00008f);
-        float open = hold ? 1.0f : 0.35f;
+        float open = hold ? 1.0f : 0.15f;
         gate += (open - gate) * (open > gate ? 0.01f : 0.0002f);
         float y = x * gain * gate, m = std::fabs(y);
         comp += (m - comp) * (m > comp ? 0.01f : 0.0002f);
         if (comp > 0.25f) y *= std::pow(0.25f / comp, 0.6f);
-        y *= 1.4f;
+        y *= 1.6f;
         peak = std::fmax(std::fabs(y), peak * 0.9997f);
         return peak > 0.89f ? y * (0.89f / peak) : y; // never clips
     }
@@ -120,17 +125,17 @@ struct Denoise { // spectral noise suppressor, 48 kHz mono, output delayed by N 
         std::complex<float> a[N]; float energy = 0;
         for (int i = 0; i < N; i++) { a[i] = in[i] * win[i]; energy += in[i] * in[i]; }
         Fft(a);
-        bool learn = energy > 1e-6f && ++frames > 3; // ignore digital silence and start-up
+        bool learn = energy > 1e-10f && ++frames > 3; // ignore digital silence and start-up
         for (int k = 0; k < B; k++) {
             float P = std::norm(a[k]);
             if (learn) {
                 S[k] = frames == 4 ? P : 0.8f * S[k] + 0.2f * P;
                 noise[k] = frames == 4 || S[k] < noise[k] ? S[k] : noise[k] * 1.002f;
             }
-            float post = P / (2 * noise[k] + 1e-12f);
+            float post = P / (3 * noise[k] + 1e-12f);
             float prio = 0.98f * gain[k] * gain[k] * last[k] + 0.02f * std::fmax(post - 1, 0.0f);
             gain[k] = prio / (1 + prio); last[k] = post;
-            a[k] *= k < 2 ? 0 : std::fmax(gain[k], 0.12f); // at most about 18 dB cut; rumble removed
+            a[k] *= k < 2 ? 0 : std::fmax(gain[k], 0.07f); // up to about 23 dB cut; rumble removed
             if (k && k < N / 2) a[N - k] = std::conj(a[k]);
         }
         for (auto& v : a) v = std::conj(v);
@@ -167,7 +172,7 @@ struct Wav { // 32-bit float stereo
 struct Audio {
     ComPtr<IAudioClient> client; ComPtr<IAudioCaptureClient> cap; std::vector<float> fifo; // starts at the next sample to be written
     double origin = 0; // recording start in 100 ns units
-    bool mic = false;
+    bool mic = false; float inPeak = 0;
     std::unique_ptr<Denoise> dn; std::unique_ptr<Wav> raw, clean;
     void Open(bool loopback, const std::wstring& id) {
         ComPtr<IMMDeviceEnumerator> en; ComPtr<IMMDevice> dev;
@@ -221,10 +226,11 @@ static void WriteAudio(IMFSinkWriter* w, DWORD stream, std::vector<Audio>& src, 
         size_t have = std::min(a.fifo.size(), x.size());
         std::copy(a.fifo.begin(), a.fifo.begin() + have, x.begin());
         a.fifo.erase(a.fifo.begin(), a.fifo.begin() + have);
+        if (a.mic) for (float v : x) a.inPeak = std::max(a.inPeak, std::fabs(v));
         if (a.raw) a.raw->Write(x);
-        if (a.dn) for (size_t i = 0; i < x.size(); i += 2) x[i] = x[i + 1] = a.dn->Process((x[i] + x[i + 1]) * 0.5f);
+        if (a.dn) for (size_t i = 0; i < x.size(); i += 2) x[i] = x[i + 1] = a.dn->Process(std::fabs(x[i]) > std::fabs(x[i + 1]) ? x[i] : x[i + 1]);
         if (a.clean) a.clean->Write(x);
-        float vol = !a.mic && src.size() > 1 ? 0.5f : 1.0f; // keep game sound under the voice
+        float vol = !a.mic && src.size() > 1 ? 0.35f : 1.0f; // keep game sound under the voice
         for (size_t i = 0; i < x.size(); i++) mix[i] += x[i] * vol;
     }
     ComPtr<IMFMediaBuffer> buf; ComPtr<IMFSample> s; BYTE* p;
@@ -567,7 +573,12 @@ static void Record(Cfg c) {
             swprintf_s(s, L"REC %02d:%02d  hardware H.264 %ux%u\nCapture %.0f fps   Encode %.0f fps   Dropped %lld   Missed %lld\nAvg %.1f Mbps   CPU %.1f%%",
                 (int)elapsed / 60, (int)elapsed % 60, ow, oh, (captured.load() - lastCap) / span, (written - lastWr) / span, dropped, missed.load(),
                 size * 8 / elapsed / 1e6, (cpu - lastCpu) / (span * 1e7 * si.dwNumberOfProcessors) * 100);
-            Post(WM_STAT, s);
+            std::wstring text = s;
+            for (auto& a : src) if (a.mic) {
+                text += L"\nMic input peak: " + std::to_wstring((int)(20 * std::log10(a.inPeak + 1e-6f))) + L" dB";
+                a.inPeak = 0;
+            }
+            Post(WM_STAT, text);
             lastStat = elapsed; lastCap = captured.load(); lastWr = written; lastCpu = cpu;
         }
     }
